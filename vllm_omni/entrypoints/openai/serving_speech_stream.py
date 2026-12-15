@@ -249,8 +249,15 @@ class OmniStreamingSpeechHandler:
             await self._send_error(websocket, f"Invalid session config: {e}")
             return None
 
-        if config.model and hasattr(self._speech_service, "_check_model"):
-            error = await self._speech_service._check_model(OpenAICreateSpeechRequest(input="ping", model=config.model))
+        service = self._speech_service
+        if getattr(service, "_diffusion_mode", False) is True:
+            # Diffusion instances bypass OpenAIServing.__init__ (no model registry); check the name directly.
+            served = getattr(service, "_diffusion_model_name", None)
+            if config.model and served and config.model != served:
+                await self._send_error(websocket, f"The model `{config.model}` does not exist.")
+                return None
+        elif config.model and hasattr(service, "_check_model"):
+            error = await service._check_model(OpenAICreateSpeechRequest(input="ping", model=config.model))
             if error is not None:
                 await self._send_error(websocket, str(error))
                 return None
@@ -283,7 +290,21 @@ class OmniStreamingSpeechHandler:
                     "or set word_timestamps=false in session.config.",
                 )
                 return
-            if not (config.stream_audio and response_format == "pcm"):
+            diffusion = getattr(self._speech_service, "_diffusion_mode", False) is True
+            if diffusion and response_format != "pcm":
+                await self._send_error(
+                    websocket,
+                    "word_timestamps=true requires response_format='pcm' (timestamps ride the "
+                    "per-sentence PCM audio.chunk stream).",
+                )
+                return
+            if diffusion and config.speed is not None and config.speed != 1.0:
+                await self._send_error(
+                    websocket,
+                    "word_timestamps=true is not supported with speed adjustment on this model.",
+                )
+                return
+            if not diffusion and not (config.stream_audio and response_format == "pcm"):
                 await self._send_error(
                     websocket,
                     "word_timestamps=true requires stream_audio=true and "
@@ -319,7 +340,8 @@ class OmniStreamingSpeechHandler:
             "sentence_text": sentence_text,
             "format": response_format,
         }
-        if config.stream_audio and response_format == "pcm":
+        diffusion_mode = getattr(self._speech_service, "_diffusion_mode", False) is True
+        if (config.stream_audio or (diffusion_mode and config.word_timestamps)) and response_format == "pcm":
             # Nominal stream rate; each audio.chunk carries the authoritative
             # per-chunk sample_rate.
             start_payload["sample_rate"] = _PCM_SAMPLE_RATE
@@ -331,7 +353,17 @@ class OmniStreamingSpeechHandler:
         generation_failed = False
         request_id = None
         try:
-            if config.stream_audio:
+            if diffusion_mode:
+                total_bytes = await self._diffusion_generate_and_send(
+                    websocket,
+                    config,
+                    request,
+                    sentence_text,
+                    utterance_index=utterance_index,
+                    sentence_index=sentence_index,
+                    response_format=response_format,
+                )
+            elif config.stream_audio:
                 request_id, generator, tts_params = await self._speech_service._prepare_speech_generation(request)
                 if config.word_timestamps:
                     total_bytes = await self._stream_audio_with_alignments(
@@ -392,6 +424,72 @@ class OmniStreamingSpeechHandler:
                 )
             except Exception:
                 logger.debug("Failed to send audio.done for sentence %d", sentence_index, exc_info=True)
+
+    async def _diffusion_generate_and_send(
+        self,
+        websocket: WebSocket,
+        config: StreamingSpeechSessionConfig,
+        request: OpenAICreateSpeechRequest,
+        sentence_text: str,
+        *,
+        utterance_index: int,
+        sentence_index: int,
+        response_format: str,
+    ) -> int:
+        """Diffusion TTS (e.g. OmniVoice): synthesize the whole sentence, then send it.
+
+        Diffusion models produce a sentence's audio in one piece, so there is no
+        chunked stream. With word_timestamps the audio goes out as one JSON
+        ``audio.chunk`` (base64 PCM, ``timestamps: null``), followed by the usual
+        trailing empty-audio chunk with the sentence's alignment, so clients of the
+        pipeline-aligner path work unchanged. Otherwise the encoded audio is sent
+        as a single binary frame, as on the non-streaming path.
+        """
+        service = self._speech_service
+        audio, sample_rate = await service._diffusion_synthesize(request)
+        if not config.word_timestamps:
+            fmt = "pcm" if config.stream_audio and response_format == "pcm" else response_format
+            data = service.encode_diffusion_audio(request, audio, sample_rate, fmt)
+            await websocket.send_bytes(data)
+            return len(data)
+
+        # Start alignment while the PCM is encoded and sent; audio never waits on it.
+        align_task = asyncio.create_task(service.diffusion_word_timestamps(audio, sample_rate, sentence_text))
+        try:
+            pcm = service.encode_diffusion_audio(request, audio, sample_rate, "pcm")
+            out_sr = int(request.sample_rate or sample_rate)
+            end_ms = int(round(len(pcm) / _BYTES_PER_SAMPLE / out_sr * 1000.0))
+            base = {
+                "type": "audio.chunk",
+                "utterance_index": utterance_index,
+                "sentence_index": sentence_index,
+                "sample_rate": out_sr,
+            }
+            await websocket.send_json(
+                {
+                    **base,
+                    "chunk_id": 0,
+                    "chunk_start_ms": 0,
+                    "chunk_end_ms": end_ms,
+                    "audio_b64": base64.b64encode(pcm).decode("ascii"),
+                    "timestamps": None,
+                }
+            )
+            timestamps = await align_task
+        finally:
+            if not align_task.done():
+                align_task.cancel()
+        await websocket.send_json(
+            {
+                **base,
+                "chunk_id": 1,
+                "chunk_start_ms": 0,
+                "chunk_end_ms": end_ms,
+                "audio_b64": "",
+                "timestamps": timestamps,
+            }
+        )
+        return len(pcm)
 
     async def _stream_audio_with_alignments(
         self,

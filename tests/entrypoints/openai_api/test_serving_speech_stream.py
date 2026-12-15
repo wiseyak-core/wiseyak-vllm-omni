@@ -771,3 +771,98 @@ class TestGeneratePcmChunksContract:
         assert asyncio.iscoroutinefunction(OmniOpenAIServingSpeech._generate_pcm_chunks) or callable(
             OmniOpenAIServingSpeech._generate_pcm_chunks
         )
+
+
+def _build_diffusion_app(mocker: MockerFixture, *, aligner_ts=None, aligner_enabled=True):
+    """Speech service stand-in for a pure-diffusion TTS (OmniVoice): whole-sentence synthesis."""
+    import numpy as np
+
+    service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+    service._diffusion_mode = True
+    service._diffusion_model_name = "omnivoice_nepali_tts"
+    service.forced_aligner_enabled = aligner_enabled
+    audio = np.zeros(24000, dtype=np.float32)  # 1 s at 24 kHz
+    service._diffusion_synthesize = mocker.AsyncMock(return_value=(audio, 24000))
+    service.encode_diffusion_audio = mocker.MagicMock(
+        side_effect=lambda req, a, sr, fmt: (b"\x00\x00" * a.size) if fmt == "pcm" else b"RIFFwav"
+    )
+    service.diffusion_word_timestamps = mocker.AsyncMock(return_value=aligner_ts)
+    app, _ = _build_test_app(service)
+    return app, service
+
+
+class TestDiffusionStreamingSpeech:
+    def test_word_timestamps_message_order(self, mocker: MockerFixture):
+        ts = [{"word": "नमस्ते", "start_ms": 80, "end_ms": 500}]
+        app, service = _build_diffusion_app(mocker, aligner_ts=ts)
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                ws.send_json({"type": "session.config", "response_format": "pcm", "word_timestamps": True})
+                ws.send_json({"type": "input.text", "text": "नमस्ते।"})
+                ws.send_json({"type": "input.done"})
+                start = ws.receive_json()
+                audio = ws.receive_json()
+                tail = ws.receive_json()
+                done = ws.receive_json()
+        assert start["type"] == "audio.start" and start["word_timestamps"] is True
+        assert start["sample_rate"] == 24000
+        assert audio["type"] == "audio.chunk" and audio["timestamps"] is None
+        assert len(base64.b64decode(audio["audio_b64"])) == 48000
+        assert audio["chunk_end_ms"] == 1000
+        assert tail["audio_b64"] == "" and tail["timestamps"] == ts
+        assert done["type"] == "audio.done" and done["error"] is False and done["total_bytes"] == 48000
+        service.diffusion_word_timestamps.assert_awaited_once()
+
+    def test_aligner_failure_still_sends_audio(self, mocker: MockerFixture):
+        app, _ = _build_diffusion_app(mocker, aligner_ts=None)
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                ws.send_json({"type": "session.config", "response_format": "pcm", "word_timestamps": True})
+                ws.send_json({"type": "input.text", "text": "नमस्ते।"})
+                ws.send_json({"type": "input.done"})
+                ws.receive_json()
+                audio = ws.receive_json()
+                tail = ws.receive_json()
+        assert audio["audio_b64"] and tail["timestamps"] is None
+
+    def test_without_word_timestamps_sends_binary(self, mocker: MockerFixture):
+        app, service = _build_diffusion_app(mocker)
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                ws.send_json({"type": "session.config", "response_format": "wav"})
+                ws.send_json({"type": "input.text", "text": "नमस्ते।"})
+                ws.send_json({"type": "input.done"})
+                ws.receive_json()
+                data = ws.receive_bytes()
+                done = ws.receive_json()
+        assert data == b"RIFFwav" and done["type"] == "audio.done"
+        service.diffusion_word_timestamps.assert_not_awaited()
+
+    def test_word_timestamps_requires_pcm(self, mocker: MockerFixture):
+        app, service = _build_diffusion_app(mocker)
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                ws.send_json({"type": "session.config", "response_format": "wav", "word_timestamps": True})
+                ws.send_json({"type": "input.text", "text": "नमस्ते।"})
+                ws.send_json({"type": "input.done"})
+                err = ws.receive_json()
+        assert err["type"] == "error" and "pcm" in err["message"]
+        service._diffusion_synthesize.assert_not_awaited()
+
+    def test_word_timestamps_requires_aligner(self, mocker: MockerFixture):
+        app, _ = _build_diffusion_app(mocker, aligner_enabled=False)
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                ws.send_json({"type": "session.config", "response_format": "pcm", "word_timestamps": True})
+                ws.send_json({"type": "input.text", "text": "नमस्ते।"})
+                ws.send_json({"type": "input.done"})
+                err = ws.receive_json()
+        assert err["type"] == "error" and "--forced-aligner" in err["message"]
+
+    def test_wrong_model_rejected(self, mocker: MockerFixture):
+        app, _ = _build_diffusion_app(mocker)
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/audio/speech/stream") as ws:
+                ws.send_json({"type": "session.config", "model": "other"})
+                err = ws.receive_json()
+        assert err["type"] == "error" and "other" in err["message"]

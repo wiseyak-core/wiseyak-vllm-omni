@@ -45,6 +45,10 @@ class ForcedAlignerConfig:
     consumed by :func:`inject_forced_aligner_stage`."""
 
     model: str
+    # "qwen3_pooling" (default): pooling stage appended after Code2Wav (Qwen3-TTS).
+    # "mms_ctc": in-process MMS CTC aligner in the API server, for pipelines with no
+    # Code2Wav stage such as diffusion OmniVoice (see utils/mms_ctc_aligner.py).
+    backend: str = "qwen3_pooling"
     runner: str | None = None
     architecture: str | None = None
     pooling_task: str | None = None
@@ -52,6 +56,13 @@ class ForcedAlignerConfig:
     dtype: str | None = None
     max_model_len: int | None = None
     trust_remote_code: bool | None = None
+    # mms_ctc only
+    device: str | None = None
+    language: str | None = None
+
+
+BACKEND_QWEN3_POOLING = "qwen3_pooling"
+BACKEND_MMS_CTC = "mms_ctc"
 
 
 def _load_forced_aligner_yaml(path: str | Path) -> dict[str, Any]:
@@ -70,10 +81,11 @@ def build_forced_aligner_config(model: str | None, config_path: str | None = Non
     Per-field overrides such as ``gpu_memory_utilization`` live in the YAML.
     """
     config_data: dict[str, Any] = {}
-    if config_path or model:
+    user_data = _load_forced_aligner_yaml(config_path) if config_path else {}
+    # The Qwen deploy defaults apply to the qwen3_pooling backend only.
+    if (config_path or model) and user_data.get("backend", BACKEND_QWEN3_POOLING) == BACKEND_QWEN3_POOLING:
         config_data.update(_load_forced_aligner_yaml(_DEFAULT_CONFIG_PATH))
-    if config_path:
-        config_data.update(_load_forced_aligner_yaml(config_path))
+    config_data.update(user_data)
     if model:
         config_data["model"] = str(model)
     if not config_data.get("model"):
@@ -112,6 +124,12 @@ def inject_forced_aligner_stage(
     )
     if fa is None:
         return pipeline, deploy
+    if fa.backend == BACKEND_MMS_CTC:
+        # In-process aligner, built by the API server; no pipeline stage.
+        logger.info("[stage_init] Forced aligner backend=mms_ctc (model=%s): no pipeline stage injected", fa.model)
+        return pipeline, deploy
+    if fa.backend != BACKEND_QWEN3_POOLING:
+        raise ValueError(f"Unknown forced_aligner backend {fa.backend!r}; expected qwen3_pooling or mms_ctc")
 
     _FA = "vllm_omni.model_executor.stage_input_processors.forced_aligner"
     new_id = len(pipeline.stages)

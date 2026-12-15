@@ -1,0 +1,19 @@
+# Forced-aligner settings for word timestamps on OmniVoice (diffusion TTS).
+#
+# Pass with:  --forced-aligner <model path> --forced-aligner-config <this file>
+# (--forced-aligner overrides `model`; --forced-aligner-device overrides `device`).
+#
+# backend mms_ctc runs an MMS wav2vec2 CTC aligner in the API server process
+# (vllm_omni/utils/mms_ctc_aligner.py) after each sentence's waveform is
+# complete. Unlike the Qwen3 aligner it adds no pipeline stage, so it works with
+# single-stage diffusion pipelines, and MMS covers ~1130 languages incl. Nepali.
+#
+# Measured on an RTX 4090, 30 Nepali OmniVoice sentences: 100% word match,
+# ~17 ms p50 / 33 ms p95 per sentence, ~0.7 GB VRAM (fp16).
+
+forced_aligner:
+  backend: mms_ctc
+  model: MahmoudAshraf/mms-300m-1130-forced-aligner
+  device: "cuda:0"
+  dtype: float16
+  language: npi   # ISO 639-3 code for uroman romanization (server-wide; request `language` is not used)
