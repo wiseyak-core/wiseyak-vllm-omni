@@ -280,6 +280,9 @@ def _conditioning_cache_salt(request, tts_params: dict | None = None) -> str:
 
 class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
     _diffusion_mode: bool = False
+    # In-process word aligner (forced_aligner backend mms_ctc); diffusion mode only.
+    _word_aligner: "Any | None" = None
+    forced_aligner_enabled: bool = False
     _media_connector: MediaConnector | None = None
     _allowed_local_media_path: str = ""
     _tts_executor: ThreadPoolExecutor | None = None
@@ -400,11 +403,16 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         stage_configs: "list[Any] | None" = None,
         allowed_local_media_path: str = "",
         allowed_media_domains: list[str] | None = None,
+        word_aligner: "Any | None" = None,
     ) -> "OmniOpenAIServingSpeech":
         """Create a speech serving instance for pure diffusion TTS models.
 
         Bypasses OpenAIServing.__init__ which requires a fully configured
         engine client that pure diffusion engines don't provide.
+
+        ``word_aligner`` (an ``MMSCTCAligner``, built when the server is launched
+        with ``--forced-aligner`` and backend ``mms_ctc``) enables
+        ``word_timestamps`` on this diffusion path.
         """
         instance = cls.__new__(cls)
         instance._diffusion_mode = True
@@ -422,8 +430,46 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         # ``_is_tts_model()`` / ``_tts_stage`` access doesn't raise AttributeError.
         instance._tts_stage = None
         instance._adapter = None
+        instance._word_aligner = word_aligner
+        instance.forced_aligner_enabled = word_aligner is not None
+        # One alignment at a time: the aligner holds one GPU model and is lock-guarded anyway;
+        # the semaphore keeps queued requests off the default thread pool.
+        instance._word_aligner_sem = asyncio.Semaphore(1)
         instance._init_speaker_storage()
         return instance
+
+    async def diffusion_word_timestamps(self, audio: np.ndarray, sample_rate: int, text: str) -> list[dict] | None:
+        """Align ``text`` to ``audio`` with the in-process aligner.
+
+        Returns ``[{word, start_ms, end_ms}]``, ``[]`` for silence, or ``None``
+        when no aligner is configured or alignment failed (audio is never blocked).
+        """
+        aligner = self._word_aligner
+        if aligner is None:
+            return None
+        try:
+            async with self._word_aligner_sem:
+                return await asyncio.to_thread(aligner.align, audio, int(sample_rate), text)
+        except Exception:
+            logger.warning("Word alignment failed; returning no timestamps", exc_info=True)
+            return None
+
+    @staticmethod
+    def _word_timestamps_headers(word_timestamps: list[dict] | None) -> dict[str, str]:
+        """``X-Word-Timestamps`` header (4 KB cap, same contract as the pipeline-aligner path)."""
+        if word_timestamps is None:
+            return {}
+        # Default ensure_ascii keeps the header latin-1 encodable (non-ASCII words \uXXXX-escaped).
+        ts_json = json.dumps(word_timestamps)
+        # Cap at 4 KB: oversized headers turn into opaque 502s at common reverse-proxy defaults.
+        if len(ts_json) <= 4096:
+            return {"X-Word-Timestamps": ts_json}
+        logger.warning(
+            "X-Word-Timestamps header omitted: %d bytes exceeds the 4 KB budget "
+            "(use the WebSocket streaming path for long transcripts)",
+            len(ts_json),
+        )
+        return {"X-Word-Timestamps-Omitted": f"oversize; bytes={len(ts_json)}; limit=4096"}
 
     def __init__(self, *args, **kwargs):
         self._media_connector = None
@@ -3445,98 +3491,21 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         request: OpenAICreateSpeechRequest,
     ) -> Response:
         """Handle speech generation for pure diffusion TTS models (e.g. OmniVoice)."""
-        from vllm_omni.outputs import OmniRequestOutput
-
         try:
-            if not request.input or not request.input.strip():
-                raise ValueError("Input text cannot be empty")
-
-            if request.ref_audio is not None:
-                fmt_err = self._validate_ref_audio_format(request.ref_audio)
-                if fmt_err:
-                    return self._diffusion_error_response(fmt_err, status_code=400)
-
-            request.voice = self._get_normalized_voice(request.voice)
-
-            has_inline_ref_audio = request.ref_audio is not None
-            err = self._apply_uploaded_speaker(request)
-            if err:
-                raise ValueError(err)
-
-            request_id = f"speech-{random_uuid()}"
-            prompt: dict[str, Any] = {"input": request.input}
-            if request.ref_audio:
-                wav, sr, _ = await self._resolve_ref_audio(request.ref_audio)
-                prompt["ref_audio"] = (np.asarray(wav, dtype=np.float32), sr)
-            if request.ref_text:
-                prompt["ref_text"] = request.ref_text
-            if request.voice:
-                if request.voice in self.uploaded_speakers and not has_inline_ref_audio:
-                    prompt["voice_name"] = request.voice
-                    prompt["voice_created_at"] = self._voice_created_at(request.voice)
-            if request.language:
-                prompt["lang"] = request.language
-            if request.instructions:
-                prompt["instruct"] = request.instructions
-
-            logger.info(
-                "Diffusion TTS speech request %s: voice_clone=%s",
-                request_id,
-                "ref_audio" in prompt,
-            )
-            _rl = getattr(self, "request_logger", None)
-            if _rl:
-                base_len = len(f"Diffusion TTS speech request {request_id}: text=")
-                raw_max = getattr(_rl, "max_log_len", None)
-                cap = raw_max if isinstance(raw_max, int) else 200
-                text = request.input[: max(cap - base_len, 0)]
-                logger.debug("Diffusion TTS speech request %s: text=%r", request_id, text)
-            if request.extra_params is not None and not isinstance(request.extra_params, dict):
-                raise ValueError("extra_params must be a JSON object/dict.")
-            extra = dict(request.extra_params or {})
-            if request.seed is not None:
-                extra["seed"] = request.seed
-            # Apply extra_params from the request to sampling params
-            sampling_params_list = self._diffusion_engine.default_sampling_params_list
-            if extra:
-                import copy
-
-                sampling_params_list = copy.deepcopy(sampling_params_list)
-                if sampling_params_list[0].extra_args is None:
-                    sampling_params_list[0].extra_args = {}
-                sampling_params_list[0].extra_args.update(extra)
-                logger.info("Applied extra_params to diffusion: %s", extra)
-
-            generator = self._diffusion_engine.generate(
-                prompt=prompt,
-                request_id=request_id,
-                sampling_params_list=sampling_params_list,
-                output_modalities=["audio"],
-            )
-
-            final_output: OmniRequestOutput | None = None
-            async for res in generator:
-                final_output = res
-
-            if final_output is None:
-                raise ValueError("No output generated from the model.")
-
-            audio_output, audio_key = self._extract_audio_output(final_output)
-            if audio_key is None:
-                raise ValueError("TTS model did not produce audio output.")
-
-            audio_tensor = audio_output[audio_key]
-            sr_raw = audio_output.get("sr", 24000)
-            sr_val = sr_raw[-1] if isinstance(sr_raw, list) and sr_raw else sr_raw
-            sample_rate = sr_val.item() if hasattr(sr_val, "item") else int(sr_val)
-
-            if isinstance(audio_tensor, list):
-                non_empty = [c for c in audio_tensor if c.numel() > 0]
-                audio_tensor = torch.cat(non_empty, dim=-1) if non_empty else np.zeros((0,), dtype=np.float32)
-            if hasattr(audio_tensor, "float"):
-                audio_tensor = audio_tensor.float().detach().cpu().numpy()
-            if audio_tensor.ndim > 1:
-                audio_tensor = audio_tensor.squeeze()
+            if request.word_timestamps and not self.forced_aligner_enabled:
+                raise ValueError("word_timestamps=true requires the server to be launched with --forced-aligner.")
+            if request.word_timestamps and request.speed is not None and request.speed != 1.0:
+                raise ValueError("word_timestamps=true is not supported with speed adjustment.")
+            if request.word_timestamps and request.is_streaming():
+                raise ValueError(
+                    "word_timestamps=true is not supported with streaming responses; use a non-streaming "
+                    "request or the WebSocket /v1/audio/speech/stream path."
+                )
+            audio_tensor, sample_rate = await self._diffusion_synthesize(request)
+            headers: dict[str, str] = {}
+            if request.word_timestamps:
+                ts = await self.diffusion_word_timestamps(audio_tensor, sample_rate, request.input)
+                headers = self._word_timestamps_headers(ts)
 
             audio_obj = CreateAudio(
                 audio_tensor=audio_tensor,
@@ -3547,7 +3516,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 base64_encode=False,
             )
             audio_response: AudioResponse = self.create_audio(audio_obj)
-            return Response(content=audio_response.audio_data, media_type=audio_response.media_type)
+            return Response(content=audio_response.audio_data, media_type=audio_response.media_type, headers=headers)
 
         except asyncio.CancelledError:
             return self._diffusion_error_response("Client disconnected")
@@ -3558,6 +3527,118 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         except Exception as e:
             logger.exception("Diffusion speech generation failed: %s", e)
             return self._diffusion_error_response(f"Speech generation failed: {e}")
+
+    def encode_diffusion_audio(
+        self, request: OpenAICreateSpeechRequest, audio: np.ndarray, sample_rate: int, response_format: str
+    ) -> bytes:
+        """Encode a synthesized diffusion waveform (resample/speed per ``request``) to ``response_format``."""
+        audio_obj = CreateAudio(
+            audio_tensor=audio,
+            sample_rate=sample_rate,
+            output_sample_rate=request.sample_rate,
+            response_format=response_format,
+            speed=self._audio_encode_speed(request),
+            base64_encode=False,
+        )
+        return self.create_audio(audio_obj).audio_data
+
+    async def _diffusion_synthesize(self, request: OpenAICreateSpeechRequest) -> tuple[np.ndarray, int]:
+        """Run the diffusion TTS engine for ``request``; return a mono float32 waveform and its sample rate.
+
+        Raises ``ValueError`` for invalid input; engine errors propagate.
+        """
+        from vllm_omni.outputs import OmniRequestOutput
+
+        if not request.input or not request.input.strip():
+            raise ValueError("Input text cannot be empty")
+
+        if request.ref_audio is not None:
+            fmt_err = self._validate_ref_audio_format(request.ref_audio)
+            if fmt_err:
+                raise ValueError(fmt_err)
+
+        request.voice = self._get_normalized_voice(request.voice)
+
+        has_inline_ref_audio = request.ref_audio is not None
+        err = self._apply_uploaded_speaker(request)
+        if err:
+            raise ValueError(err)
+
+        request_id = f"speech-{random_uuid()}"
+        prompt: dict[str, Any] = {"input": request.input}
+        if request.ref_audio:
+            wav, sr, _ = await self._resolve_ref_audio(request.ref_audio)
+            prompt["ref_audio"] = (np.asarray(wav, dtype=np.float32), sr)
+        if request.ref_text:
+            prompt["ref_text"] = request.ref_text
+        if request.voice:
+            if request.voice in self.uploaded_speakers and not has_inline_ref_audio:
+                prompt["voice_name"] = request.voice
+                prompt["voice_created_at"] = self._voice_created_at(request.voice)
+        if request.language:
+            prompt["lang"] = request.language
+        if request.instructions:
+            prompt["instruct"] = request.instructions
+
+        logger.info(
+            "Diffusion TTS speech request %s: voice_clone=%s",
+            request_id,
+            "ref_audio" in prompt,
+        )
+        _rl = getattr(self, "request_logger", None)
+        if _rl:
+            base_len = len(f"Diffusion TTS speech request {request_id}: text=")
+            raw_max = getattr(_rl, "max_log_len", None)
+            cap = raw_max if isinstance(raw_max, int) else 200
+            text = request.input[: max(cap - base_len, 0)]
+            logger.debug("Diffusion TTS speech request %s: text=%r", request_id, text)
+        if request.extra_params is not None and not isinstance(request.extra_params, dict):
+            raise ValueError("extra_params must be a JSON object/dict.")
+        extra = dict(request.extra_params or {})
+        if request.seed is not None:
+            extra["seed"] = request.seed
+        # Apply extra_params from the request to sampling params
+        sampling_params_list = self._diffusion_engine.default_sampling_params_list
+        if extra:
+            import copy
+
+            sampling_params_list = copy.deepcopy(sampling_params_list)
+            if sampling_params_list[0].extra_args is None:
+                sampling_params_list[0].extra_args = {}
+            sampling_params_list[0].extra_args.update(extra)
+            logger.info("Applied extra_params to diffusion: %s", extra)
+
+        generator = self._diffusion_engine.generate(
+            prompt=prompt,
+            request_id=request_id,
+            sampling_params_list=sampling_params_list,
+            output_modalities=["audio"],
+        )
+
+        final_output: OmniRequestOutput | None = None
+        async for res in generator:
+            final_output = res
+
+        if final_output is None:
+            raise ValueError("No output generated from the model.")
+
+        audio_output, audio_key = self._extract_audio_output(final_output)
+        if audio_key is None:
+            raise ValueError("TTS model did not produce audio output.")
+
+        audio_tensor = audio_output[audio_key]
+        sr_raw = audio_output.get("sr", 24000)
+        sr_val = sr_raw[-1] if isinstance(sr_raw, list) and sr_raw else sr_raw
+        sample_rate = sr_val.item() if hasattr(sr_val, "item") else int(sr_val)
+
+        if isinstance(audio_tensor, list):
+            non_empty = [c for c in audio_tensor if c.numel() > 0]
+            audio_tensor = torch.cat(non_empty, dim=-1) if non_empty else np.zeros((0,), dtype=np.float32)
+        if hasattr(audio_tensor, "float"):
+            audio_tensor = audio_tensor.float().detach().cpu().numpy()
+        if audio_tensor.ndim > 1:
+            audio_tensor = audio_tensor.squeeze()
+        return np.asarray(audio_tensor, dtype=np.float32).reshape(-1), int(sample_rate)
 
     @staticmethod
     def _diffusion_error_response(message: str, status_code: int = 500) -> Response:

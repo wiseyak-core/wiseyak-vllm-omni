@@ -167,7 +167,11 @@ from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
 from vllm_omni.entrypoints.utils import PureDiffusionLauncherAdapter
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
-from vllm_omni.utils.forced_aligner import build_forced_aligner_config
+from vllm_omni.utils.forced_aligner import (
+    BACKEND_MMS_CTC,
+    BACKEND_QWEN3_POOLING,
+    build_forced_aligner_config,
+)
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser, TrackingNamespace
 
 logger = init_logger(__name__)
@@ -954,9 +958,14 @@ async def omni_init_app_state(
             stage_configs=diffusion_stage_configs,
             allowed_local_media_path=getattr(args, "allowed_local_media_path", ""),
             allowed_media_domains=getattr(args, "allowed_media_domains", None),
+            word_aligner=_build_diffusion_word_aligner(args),
         )
         state.openai_serving_duplex = None
-        state.openai_streaming_speech = None
+        # WS /v1/audio/speech/stream for diffusion TTS: each sentence is synthesized whole
+        # (no chunked audio), then optionally aligned (word_timestamps).
+        state.openai_streaming_speech = OmniStreamingSpeechHandler(
+            speech_service=state.openai_serving_speech,
+        )
         state.openai_streaming_video = None
         state.openai_serving_realtime_robot = ServingRealtimeRobotOpenPI.create_policy_server(
             engine_client=engine_client,
@@ -1257,11 +1266,7 @@ async def omni_init_app_state(
         state.openai_serving_models,
         request_logger=request_logger,
         model_name=model_name,
-        forced_aligner_enabled=build_forced_aligner_config(
-            getattr(args, "forced_aligner", None),
-            getattr(args, "forced_aligner_config", None),
-        )
-        is not None,
+        forced_aligner_enabled=_pooling_forced_aligner_enabled(args),
     )
 
     # Warm up speech pipeline (CUDA Graph capture, torch.compile) so the first
@@ -1775,6 +1780,39 @@ async def delete_voice(name: str, raw_request: Request):
             err_type="InternalServerError",
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
         )
+
+
+def _pooling_forced_aligner_enabled(args) -> bool:
+    """True when --forced-aligner selects the pipeline pooling aligner stage (Qwen3-TTS)."""
+    fa = build_forced_aligner_config(
+        getattr(args, "forced_aligner", None),
+        getattr(args, "forced_aligner_config", None),
+    )
+    return fa is not None and fa.backend == BACKEND_QWEN3_POOLING
+
+
+def _build_diffusion_word_aligner(args):
+    """Build the in-process word aligner for diffusion TTS, or None when not requested.
+
+    Only the ``mms_ctc`` backend applies to diffusion pipelines; the Qwen3 pooling
+    aligner needs a Code2Wav stage and is ignored here with a warning.
+    """
+    fa = build_forced_aligner_config(
+        getattr(args, "forced_aligner", None),
+        getattr(args, "forced_aligner_config", None),
+    )
+    if fa is None:
+        return None
+    if fa.backend != BACKEND_MMS_CTC:
+        logger.warning(
+            "--forced-aligner backend %r is not supported for diffusion TTS; word timestamps disabled. "
+            "Use --forced-aligner-config with backend: mms_ctc.",
+            fa.backend,
+        )
+        return None
+    from vllm_omni.utils.mms_ctc_aligner import build_mms_aligner
+
+    return build_mms_aligner(fa, device_override=getattr(args, "forced_aligner_device", None))
 
 
 @router.websocket("/v1/audio/speech/stream")
