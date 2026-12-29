@@ -50,3 +50,19 @@ def test_request_is_seeded_requires_the_client_marker() -> None:
     assert request_is_seeded(_Params(None, {"omni_user_seed": True})) is False
     # An explicit seed of 0 is still explicit when the client marked it.
     assert request_is_seeded(_Params(0, {"omni_user_seed": True})) is True
+
+
+def test_isolation_disabled_by_env(monkeypatch):
+    """wiseyak: VLLM_OMNI_SEEDED_ISOLATION=0 lets seeded requests co-batch."""
+    import importlib
+
+    import vllm_omni.core.sched.seeded_isolation as si
+
+    monkeypatch.setenv("VLLM_OMNI_SEEDED_ISOLATION", "0")
+    si = importlib.reload(si)
+    try:
+        assert si.isolation_plan(has_running=True, seeded_running=True, seeded_waiting=True) == (False, False)
+        assert si.isolation_plan(has_running=True, seeded_running=False, seeded_waiting=True) == (False, False)
+    finally:
+        monkeypatch.delenv("VLLM_OMNI_SEEDED_ISOLATION")
+        importlib.reload(si)

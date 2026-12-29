@@ -31,6 +31,13 @@ unit-tested without a GPU or a scheduler instance.
 
 from __future__ import annotations
 
+import os
+
+
+# wiseyak: VLLM_OMNI_SEEDED_ISOLATION=0 disables isolation. wiseai-tts sends a seed on
+# every request (voice consistency), which otherwise serializes the whole engine.
+SEEDED_ISOLATION_ENABLED = os.environ.get("VLLM_OMNI_SEEDED_ISOLATION", "1").strip().lower() not in ("0", "false", "no", "off")
+
 
 def isolation_plan(
     *,
@@ -48,6 +55,10 @@ def isolation_plan(
     * ``promote_seeded_request`` - move the oldest waiting seeded request to the
       front of the queue and admit exactly one request, so it starts alone.
     """
+    if not SEEDED_ISOLATION_ENABLED:
+        # Fork knob: seeded requests batch like unseeded ones (seed still applies,
+        # output is no longer bit-identical to a solo run of the same request).
+        return False, False
     if seeded_running:
         # The seeded request owns the engine until it finishes.
         return True, False
