@@ -62,7 +62,7 @@ async def test_serving_adapter_transports_reference_as_float32_bytes(uploaded) -
     adapter._tokenizer = Tokenizer()
     adapter._encode = lambda _text: []
     request = SimpleNamespace(
-        ref_audio=None if uploaded else "data:audio/test", input="hello", ref_text=None, voice=None
+        ref_audio=None if uploaded else "data:audio/test", input="hello", ref_text=None, voice=None, instructions=None
     )
     uploaded_ref = (np.arange(8, dtype=np.float32), 16000) if uploaded else None
     prompt = await adapter._build_prompt(request, uploaded_ref=uploaded_ref)

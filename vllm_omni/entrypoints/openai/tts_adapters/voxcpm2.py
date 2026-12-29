@@ -1,9 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""VoxCPM2 serving adapter (AR base-LM + diffusion side-computation)."""
+"""VoxCPM2 serving adapter, wiseyak version of the 0.34 file. Differences from upstream:
+- our trained voices by name: voice="navaraj" becomes the "(Navaraj)" control text the model was trained with;
+- `instructions` (emotion or free style) joins it: "(Navaraj, angry)"; without a preset voice "(angry)";
+- no Chinese/English text normalizer and no digit shaping: callers send text already normalized (wiseai-tts);
+- length cap from the text, so a take that never stops cannot run for minutes;
+- start-up warm-up covers every batch size and all kinds of request, so no caller pays for graph building."""
 
+import asyncio
+import re
 import time
-from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -13,25 +19,26 @@ from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechReques
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest, apply_max_new_tokens
 from vllm_omni.entrypoints.openai.tts_adapters.capabilities import load_precomputed_speakers
-from vllm_omni.entrypoints.openai.tts_adapters.voxcpm2_digits import (
-    normalize_voxcpm2_text,
-    shape_voxcpm2_edge_digits,
-)
 from vllm_omni.utils.speaker_cache import validate_voxcpm2_profile
 
 logger = init_logger(__name__)
 
 
-@lru_cache(maxsize=1)
-def _text_normalizer():
-    """Lazy TextNormalizer singleton (None when unavailable = TN off)."""
-    try:
-        from voxcpm.utils.text_normalize import TextNormalizer
+PRESETS = {n.lower(): n for n in ("Navaraj", "Aayush", "Bikram", "Deepika", "Sujata", "Pooja")}
 
-        return TextNormalizer()
-    except Exception:
-        logger.warning("VoxCPM2 TextNormalizer unavailable, TN disabled")
-        return None
+
+def control_text(voice: str | None, instructions: str | None, cloning: bool) -> str:
+    """The "(...)" prefix from training: voice name first, then the emotion or style."""
+    parts = [PRESETS[voice]] if voice in PRESETS and not cloning else []
+    style = re.sub(r"\s+", " ", re.sub(r"[()（）]", " ", instructions or "")).strip()
+    if style and style.lower() != "neutral":
+        parts.append(style)
+    return f"({', '.join(parts)})" if parts else ""
+
+
+def length_cap(text: str) -> int:
+    """Audio steps (0.16 s each) allowed for a text: about 3x the usual length, same rule as our test page."""
+    return min(1500, 60 + len(text))
 
 
 @register_tts_adapter
@@ -94,11 +101,8 @@ class VoxCPM2Adapter(ARTTSAdapter):
             ref_audio = np.ascontiguousarray(wav_np, dtype=np.float32).tobytes()
         elif request.voice is not None:
             voice_profile = self.capabilities.precomputed_speakers.get(request.voice.lower())
-        # Edge digit-run prosody shaping (comma lead-in / sentence-final stop /
-        # lone-zero sentinel) BEFORE tokenization, then TextNormalizer on the
-        # shaped text; see voxcpm2_digits for the measured rationale.
-        text = shape_voxcpm2_edge_digits(request.input)
-        text = normalize_voxcpm2_text(text, _text_normalizer())
+        cloning = ref_audio is not None or voice_profile is not None
+        text = control_text((request.voice or "").lower(), request.instructions, cloning) + request.input.strip()
         return build_voxcpm2_prompt(
             hf_config=self.ctx.engine_client.model_config.hf_config,
             tokenizer=self._tokenizer,
@@ -172,26 +176,41 @@ class VoxCPM2Adapter(ARTTSAdapter):
         """
         server = self.ctx.server
         t0 = time.time()
-        logger.info("Running warmup speech request for model_type=%s", self.name)
-        # VoxCPM2 has no predefined speaker presets — "default" means zero-shot
-        # mode (no voice cloning).  The voice field is required by the OpenAI
-        # API schema but semantically ignored by the model.
-        warmup_req = OpenAICreateSpeechRequest(
-            input="Warmup.",
-            voice="default",
-            response_format="wav",
-            speed=1.0,
-            stream=False,
-            model=server.model_name,
-        )
-        try:
-            _audio_bytes, _media_type = await server._generate_audio_bytes(warmup_req, request_id="speech-warmup")
-        except Exception as exc:
-            logger.warning("Speech warmup failed (non-fatal): %s", exc)
-            return
+        short = "नमस्ते, स्वागत छ।"
+        long = "हजुरको खाता नम्बर र जन्म मिति बताइदिनुहोस्, म तुरुन्तै विवरण हेरेर हजुरलाई जानकारी दिन्छु। "
 
-        elapsed = time.time() - t0
-        logger.info("Speech warmup complete in %.1fs", elapsed)
+        def req(text: str, voice: str, cap: int) -> OpenAICreateSpeechRequest:
+            return OpenAICreateSpeechRequest(
+                input=text,
+                voice=voice,
+                response_format="wav",
+                speed=1.0,
+                stream=False,
+                model=server.model_name,
+                max_new_tokens=cap,
+            )
+
+        async def one(i: int, r: OpenAICreateSpeechRequest) -> bool:
+            try:
+                await server._generate_audio_bytes(r, request_id=f"speech-warmup-{i}")
+                return True
+            except Exception as exc:
+                logger.warning("Speech warmup request failed (non-fatal): %s", exc)
+                return False
+
+        n = i = 0
+        voices = list(PRESETS)
+        size = getattr(self, "warmup_batch", 8)
+        for rnd in range(2):
+            for k in (1, 2, 3, 4, 5, 6, 7, 8):
+                if k > size:
+                    break
+                batch = [
+                    req(short if (j + rnd) % 2 else long * (1 + j % 2), voices[j % 6], 12 + 5 * j) for j in range(k)
+                ]
+                n += sum(await asyncio.gather(*[one(i + j, r) for j, r in enumerate(batch)]))
+                i += k
+        logger.info("Speech warmup complete: %d of %d requests in %.1fs", n, i, time.time() - t0)
 
     def _load_precomputed_speakers(self) -> dict[str, dict]:
         return load_precomputed_speakers(
@@ -201,7 +220,7 @@ class VoxCPM2Adapter(ARTTSAdapter):
         )
 
     def _load_supported_speakers(self) -> list[str]:
-        return ["default"]
+        return ["default", *PRESETS]
 
     def apply_sampling_overrides(
         self,
@@ -210,4 +229,6 @@ class VoxCPM2Adapter(ARTTSAdapter):
         prompt: dict[str, Any] | None = None,
         request_id: str | None = None,
     ) -> list:
+        if request.max_new_tokens is None:
+            request = request.model_copy(update={"max_new_tokens": length_cap(request.input)})
         return apply_max_new_tokens(sampling_params_list, request)
