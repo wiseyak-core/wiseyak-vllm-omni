@@ -50,6 +50,7 @@ from vllm_omni.utils.speaker_cache import (
 from vllm_omni.worker.runner_assisted_metadata import RunnerAssistedFullAttentionMetadataRequest
 
 from .lora import merge_voxcpm2_lora
+from .lowmem import FP8, quantize, share
 from .minicpm4_paged import MiniCPM4PagedForVoxCPM2, MiniCPM4PagedResidualLM
 from .runtime_config import _VoxCPM2RuntimeConfig, reject_outer_full_cudagraph
 from .voxcpm2_import_utils import import_voxcpm2_core
@@ -661,7 +662,9 @@ def _install_locdit_fused_qkv(
         if apply_rotary is None:
             continue
         weight = torch.cat([attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight], dim=0).detach()
-        attn.register_buffer("_voxcpm2_fused_qkv_weight", weight, persistent=False)
+        attn.register_buffer(
+            "_voxcpm2_fused_qkv_weight", share(weight, attn.q_proj, attn.k_proj, attn.v_proj), persistent=False
+        )
 
         def _forward(
             self,
@@ -727,7 +730,7 @@ def _install_locdit_fused_mlp(estimator: nn.Module) -> int:
         if (gate_bias is None) != (up_bias is None):
             continue
         weight = torch.cat([gate_proj.weight, up_proj.weight], dim=0).detach()
-        mlp.register_buffer("_voxcpm2_fused_gate_up_weight", weight, persistent=False)
+        mlp.register_buffer("_voxcpm2_fused_gate_up_weight", share(weight, gate_proj, up_proj), persistent=False)
         if gate_bias is not None and up_bias is not None:
             bias = torch.cat([gate_bias, up_bias], dim=0).detach()
             mlp.register_buffer("_voxcpm2_fused_gate_up_bias", bias, persistent=False)
@@ -1110,7 +1113,9 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         # Wrap audio_vae.encode so all callers (_encode_raw_audio, native
         # _encode_wav / build_prompt_cache) are dtype-safe under the bf16
         # cast; see _install_dtype_aware_encode for the fp32 output contract.
-        _install_dtype_aware_encode(self._tts, self._vae_dtype)
+        # wiseyak: bf16 distorts the encoded reference voice (about 5% error, fp16 0.5%), so the encoder runs in fp16
+        self._tts.audio_vae.encoder.to(torch.float16)
+        _install_dtype_aware_encode(self._tts, torch.float16)
         self._patch_size = self._tts.patch_size
         self._feat_dim = self._tts.feat_dim
         self._sample_rate = getattr(self.config, "sample_rate", 48000)
@@ -4484,6 +4489,8 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             self._startup_lora_applied = True
             logger.info("Merged VoxCPM2 startup LoRA from %s into %d linear layers", adapter_path, merged)
 
+        if FP8:
+            logger.info("VoxCPM2: %d language-model layers in FP8", quantize(self.model, self.residual_model))
         logger.info(
             "Loaded VoxCPM2 (patch=%d, feat_dim=%d, dtype=%s)", self._patch_size, self._feat_dim, self._side_dtype
         )

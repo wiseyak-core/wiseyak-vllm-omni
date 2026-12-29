@@ -22,6 +22,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import make_empty_intermediate_tensors_factory
 from vllm.sequence import IntermediateTensors
 
+from .lowmem import share
 from .minicpm4_hf_compat import (
     _apply_rotary_pos_emb,
     _MiniCPMLongRoPE,
@@ -77,6 +78,7 @@ class _PagedMiniCPM4Attention(nn.Module):
         self.v_proj = nn.Linear(hidden_size, self.kv_size, bias=False)
         self.o_proj = nn.Linear(self.q_size, hidden_size, bias=False)
         self._fused_qkv_weight: torch.Tensor | None = None
+        self.qkv_fp8: nn.Module | None = None
 
         self.attn = Attention(
             self.num_heads,
@@ -95,15 +97,24 @@ class _PagedMiniCPM4Attention(nn.Module):
     ) -> torch.Tensor:
         """Forward: fused QKV → fp32 RoPE → PagedAttention → o_proj."""
         if self._fused_qkv_weight is None:
-            self._fused_qkv_weight = torch.cat(
-                [
-                    self.q_proj.weight,
-                    self.k_proj.weight,
-                    self.v_proj.weight,
-                ],
-                dim=0,
-            ).detach()
-        qkv = nn.functional.linear(hidden_states, self._fused_qkv_weight)
+            self._fused_qkv_weight = share(
+                torch.cat(
+                    [
+                        self.q_proj.weight,
+                        self.k_proj.weight,
+                        self.v_proj.weight,
+                    ],
+                    dim=0,
+                ).detach(),
+                self.q_proj,
+                self.k_proj,
+                self.v_proj,
+            )
+        qkv = (
+            nn.functional.linear(hidden_states, self._fused_qkv_weight)
+            if self.qkv_fp8 is None
+            else self.qkv_fp8(hidden_states)
+        )
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         if rope_emb is not None:
@@ -311,10 +322,15 @@ class MiniCPM4PagedForVoxCPM2(nn.Module):
         for layer in self.layers:
             attn = layer.self_attn
             if attn._fused_qkv_weight is None:
-                attn._fused_qkv_weight = torch.cat(
-                    [attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight],
-                    dim=0,
-                ).detach()
+                attn._fused_qkv_weight = share(
+                    torch.cat(
+                        [attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight],
+                        dim=0,
+                    ).detach(),
+                    attn.q_proj,
+                    attn.k_proj,
+                    attn.v_proj,
+                )
 
     def compile_selective(self) -> list[str]:
         """Compile the full model ``forward`` as one graph.
@@ -419,10 +435,15 @@ class MiniCPM4PagedResidualLM(nn.Module):
         for layer in self.layers:
             attn = layer.self_attn
             if attn._fused_qkv_weight is None:
-                attn._fused_qkv_weight = torch.cat(
-                    [attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight],
-                    dim=0,
-                ).detach()
+                attn._fused_qkv_weight = share(
+                    torch.cat(
+                        [attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight],
+                        dim=0,
+                    ).detach(),
+                    attn.q_proj,
+                    attn.k_proj,
+                    attn.v_proj,
+                )
 
     def compile_selective(self) -> list[str]:
         """Compile the full residual model forward as one graph (same strategy as base_lm)."""
