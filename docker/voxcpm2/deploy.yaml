@@ -1,0 +1,14 @@
+# VoxCPM2 (wiseyak finetune) on vLLM-Omni 0.34, measured on an RTX 4090 on 2026-12-28.
+# Staged at /opt/voxcpm2/deploy.yaml, the path compose passes to --deploy-config.
+base_config: /usr/local/lib/python3.12/dist-packages/vllm_omni/deploy/voxcpm2.yaml
+stages:
+  - stage_id: 0
+    max_num_seqs: 8                       # callers at once
+    max_model_len: 2048
+    max_num_batched_tokens: 2048
+    kv_cache_memory_bytes: 402653184       # 384 MB = 10,900 steps, about 1,360 per caller
+    engine_extras:
+      hf_overrides:
+        voxcpm2_runtime_config:
+          inference_timesteps: 10         # 8 / 6 / 5 are 8 / 14 / 18 ms faster to first sound, but the voice match drops
+          cfg_value: 2.0

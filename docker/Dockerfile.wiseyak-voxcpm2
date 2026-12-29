@@ -1,0 +1,66 @@
+# wiseyak deployment image for VoxCPM2: a full vllm-omni install on vLLM 0.34.
+#
+# This is the image wiseai-tts pulls as
+#   registry.wiseai.wiseyak.com/wiseyak-voxcpm2:<tag>
+# built, pushed and verified by scripts/engine-image.sh in wiseai-inference.
+#
+# The counterpart of docker/Dockerfile.wiseyak (OmniVoice, branch wiseyak-omnivoice).
+# Model weights are never baked in: they are bind-mounted by the service.
+#
+# Base is pinned to the upstream release this branch sits on. Bump it in the same commit
+# as the upstream merge; engine-image.sh refuses to build when the two disagree.
+
+FROM vllm/vllm-openai:v0.34.0
+
+ARG COMMON_WORKDIR=/app
+WORKDIR ${COMMON_WORKDIR}
+
+RUN apt-get update && \
+    apt-get install -y git jq && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY . ${COMMON_WORKDIR}/vllm-omni
+
+# librosa is imported by voxcpm. constraints.txt is the package set of the validated image,
+# so a rebuild cannot pick up newer dependencies on its own.
+RUN cd ${COMMON_WORKDIR}/vllm-omni && \
+    SETUPTOOLS_SCM_PRETEND_VERSION="0.34.0" uv pip install --system --no-cache-dir \
+      --constraint docker/voxcpm2/constraints.txt "." librosa
+
+RUN ln -sf /usr/bin/python3 /usr/bin/python
+
+# The voxcpm model code, without its training and web-UI dependencies. It stays outside
+# site-packages because its own dependency list does not match this image. The base image's
+# UV_OVERRIDE is cleared because its entries carry no hash.
+RUN UV_OVERRIDE= uv pip install --target /opt/voxcpm --no-deps --no-cache-dir --require-hashes \
+      -r ${COMMON_WORKDIR}/vllm-omni/docker/voxcpm2/requirements.txt
+
+# VLLM_OMNI_SEEDED_ISOLATION=0: wiseai-tts sends a seed on every request, and upstream
+# serializes seeded requests; see vllm_omni/core/sched/seeded_isolation.py.
+# VOXCPM2_FP8=1: 8-bit language-model layers; see models/voxcpm2/lowmem.py.
+ENV VLLM_OMNI_SEEDED_ISOLATION=0 \
+    VOXCPM2_FP8=1 \
+    PYTHONPATH=/opt/voxcpm \
+    VLLM_NO_USAGE_STATS=1 \
+    DO_NOT_TRACK=1 \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1
+
+RUN mkdir -p /opt/voxcpm2 && \
+    cp ${COMMON_WORKDIR}/vllm-omni/docker/voxcpm2/deploy.yaml /opt/voxcpm2/deploy.yaml
+
+# Run from / so the installed package is checked, not the source tree.
+RUN cd / && python3 -W ignore -c "\
+import os, vllm, vllm_omni; \
+from voxcpm.core import VoxCPM; \
+from vllm_omni.core.sched import seeded_isolation as s; \
+from vllm_omni.model_executor.models.voxcpm2 import lowmem; \
+from vllm_omni.entrypoints.openai.tts_adapters import voxcpm2 as v; \
+assert not s.SEEDED_ISOLATION_ENABLED, 'seeded requests would not batch'; \
+assert lowmem.FP8, 'FP8 is off'; \
+assert v.control_text('navaraj', 'angry', False) == '(Navaraj, angry)', 'adapter'; \
+assert os.path.exists(os.path.join(os.path.dirname(vllm_omni.__file__), 'deploy/voxcpm2.yaml')), 'base profile'; \
+print('vllm', vllm.__version__, '- VoxCPM2 imports OK')"
+
+ENTRYPOINT []
