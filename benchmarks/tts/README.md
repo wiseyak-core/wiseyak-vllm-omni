@@ -85,6 +85,25 @@ vllm bench serve --omni \
     --save-result --result-dir ./results
 ```
 
+#### Set the sample rate for models that are not 24 kHz
+
+Streamed PCM carries no header, so the harness derives `audio_duration` from the
+byte count and a **default 24000 Hz** assumption
+(`vllm_omni/metrics/definitions.py:DEFAULT_AUDIO_SAMPLE_RATE`). For a model that
+emits another rate, export the real one or every duration-derived metric is
+wrong by `real_sr / 24000`:
+
+```bash
+# Audio8 TTS, Fish Speech S2 Pro, Ming-omni-tts, ... all decode at 44.1 kHz
+export VLLM_OMNI_BENCH_AUDIO_SAMPLE_RATE=44100
+```
+
+Without it, a 44.1 kHz model reports `audio_duration` 1.84x too long, so
+`audio_rtf` looks 1.84x *better* than reality and `audio_underrun` /
+`Streaming continuity OK rate` are measured against inflated chunk budgets.
+A quick sanity check: compare `Mean AUDIO_DURATION (s)` against the actual
+length of a saved WAV for the same prompt.
+
 #### Streaming continuity (`audio_underrun`)
 
 `audio_underrun` (seconds) is the per-request worst-case buffer deficit
@@ -102,6 +121,21 @@ chunk arrival times during the SSE stream and surfaces:
 This captures the failure mode where `RTF_p50 < 1` (server keeps up in
 aggregate) but per-stream chunk arrival is bursty enough that listeners
 still hear gaps - common at high concurrency on streaming TTS pipelines.
+
+Add `--save-detailed --save-result` to retain `audio_stream_details` in the
+benchmark JSON. Entries follow request order and record PCM sample rate,
+channels, sample width, relative arrival times, read byte counts, and response
+EOF time. The EOF time is null when the stream did not finish. Uncaptured
+requests have null entries; use the corresponding errors to interpret failures.
+These are client HTTP read boundaries, which can split or merge server audio
+chunks. They do not measure codec execution intervals.
+
+For every `openai-audio-speech` run, including without `--save-detailed`, an
+HTTP 200 response with no PCM bytes or an incomplete final PCM frame is a
+failed request. It is excluded from `completed` and successful-request metrics;
+the error includes the response Content-Type. Valid PCM responses are unchanged.
+The DFX runner requires `completed` to equal the requested count, so these
+failures also fail that gate; no performance thresholds are relaxed.
 
 #### Add WER / SIM / UTMOS to any of the above
 

@@ -1,4 +1,4 @@
-# wiseyak deployment image for OmniVoice — a full vllm-omni install on vLLM 0.28.
+# wiseyak deployment image for OmniVoice — a full vllm-omni install on vLLM 0.34.
 #
 # This is the image wiseai-tts pulls as
 #   registry.wiseai.wiseyak.com/wiseyak-vllm-omni:<tag>
@@ -20,7 +20,7 @@
 # commit as the rebase; a mismatch between the base's vLLM and this checkout's
 # expected APIs is what broke the previous 0.26-based overlay image.
 
-FROM vllm/vllm-openai:v0.28.0
+FROM vllm/vllm-openai:v0.34.0
 
 ARG COMMON_WORKDIR=/app
 WORKDIR ${COMMON_WORKDIR}
@@ -33,7 +33,7 @@ RUN apt-get update && \
 RUN mkdir -p ${COMMON_WORKDIR}/vllm-omni
 COPY . ${COMMON_WORKDIR}/vllm-omni
 RUN cd ${COMMON_WORKDIR}/vllm-omni && \
-    SETUPTOOLS_SCM_PRETEND_VERSION="0.28.0" uv pip install --python "$(python3 -c 'import sys; print(sys.executable)')" --no-cache-dir "."
+    SETUPTOOLS_SCM_PRETEND_VERSION="0.34.0" uv pip install --python "$(python3 -c 'import sys; print(sys.executable)')" --no-cache-dir "."
 
 RUN ln -sf /usr/bin/python3 /usr/bin/python
 
