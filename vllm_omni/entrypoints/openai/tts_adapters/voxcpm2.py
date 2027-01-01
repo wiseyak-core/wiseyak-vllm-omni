@@ -8,6 +8,7 @@
 - start-up warm-up covers every batch size and all kinds of request, so no caller pays for graph building."""
 
 import asyncio
+import base64
 import re
 import time
 from typing import Any
@@ -207,6 +208,35 @@ class VoxCPM2Adapter(ARTTSAdapter):
                     break
                 batch = [
                     req(short if (j + rnd) % 2 else long * (1 + j % 2), voices[j % 6], 12 + 5 * j) for j in range(k)
+                ]
+                n += sum(await asyncio.gather(*[one(i + j, r) for j, r in enumerate(batch)]))
+                i += k
+
+        # Clients that clone a voice send the same reference clip with every request, and
+        # preprocess_batch_mrv2 encodes a burst of same-shaped references as one batch.
+        # Preset voices never take that path, so the first real burst of N callers paid a
+        # torch.compile recompile of the reference encoder (~7 s at N=4). Synthesize one clip
+        # and send it back as the reference in bursts of every size up to warmup_batch.
+        try:
+            clip, _ = await server._generate_audio_bytes(req(long, voices[0], 120), request_id="speech-warmup-ref")
+            reference = "data:audio/wav;base64," + base64.b64encode(clip).decode()
+        except Exception as exc:
+            logger.warning("Speech warmup reference clip failed (non-fatal): %s", exc)
+            reference = None
+        if reference is not None:
+            for k in range(1, size + 1):
+                batch = [
+                    OpenAICreateSpeechRequest(
+                        input=short,
+                        ref_audio=reference,
+                        ref_text=long,
+                        response_format="wav",
+                        speed=1.0,
+                        stream=False,
+                        model=server.model_name,
+                        max_new_tokens=12,
+                    )
+                    for _ in range(k)
                 ]
                 n += sum(await asyncio.gather(*[one(i + j, r) for j, r in enumerate(batch)]))
                 i += k
