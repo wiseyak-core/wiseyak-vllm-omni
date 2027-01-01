@@ -2853,8 +2853,11 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                         sampling.seed = int(extra.pop("seed"))
                     except (TypeError, ValueError) as exc:
                         raise ValueError("seed must be an integer") from exc
-                    if sampling.extra_args is not None and "seed" in sampling.extra_args:
-                        sampling.extra_args["seed"] = sampling.seed
+                    # The OmniVoice pipeline reads its seed from extra_args, not from
+                    # sampling.seed; without this copy a seeded request runs unseeded.
+                    if sampling.extra_args is None:
+                        sampling.extra_args = {}
+                    sampling.extra_args["seed"] = sampling.seed
 
                 # This change allows StepScheduler read total_steps from upper
                 # sampling.num_inference_steps, check diffusion/sched/step_scheduler:_get_total_steps
