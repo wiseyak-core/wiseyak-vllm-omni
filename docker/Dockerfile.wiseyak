@@ -25,6 +25,10 @@ FROM vllm/vllm-openai:v0.34.0
 ARG COMMON_WORKDIR=/app
 WORKDIR ${COMMON_WORKDIR}
 
+# Qwen3-TTS is served from this image too. wiseai-tts sends a seed on every request, and
+# upstream serializes seeded requests; 0 lets them batch (vllm_omni/core/sched/seeded_isolation.py).
+ENV VLLM_OMNI_SEEDED_ISOLATION=0
+
 RUN apt-get update && \
     apt-get install -y git jq && \
     apt-get clean && \
@@ -60,6 +64,7 @@ import vllm; \
 from vllm_omni.entrypoints.openai import serving_speech; \
 from vllm_omni.diffusion.models.omnivoice import pipeline_omnivoice as p; \
 assert p.OmniVoicePipeline.supports_request_batch, 'pipeline cannot batch'; \
+from vllm_omni.core.sched import seeded_isolation as s; assert not s.SEEDED_ISOLATION_ENABLED, 'seeded requests would not batch'; \
 import uroman; from vllm_omni.utils import mms_ctc_aligner; \
 from vllm_omni.utils.forced_aligner import build_forced_aligner_config as b; \
 assert b(None, '/opt/omnivoice/aligner.yaml').backend == 'mms_ctc', 'aligner profile'; \
